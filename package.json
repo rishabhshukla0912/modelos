@@ -1,0 +1,7 @@
+{
+  "name": "modelos",
+  "private": true,
+  "version": "0.1.0",
+  "description": "ModelOS monorepo — frontend will live under apps/web",
+  "workspaces": ["apps/web", "packages/*"]
+}
