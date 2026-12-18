@@ -52,7 +52,12 @@ class CodexAdapter(ProviderAdapter):
         if not path:
             raise RuntimeError("codex binary not found")
 
-        cmd = [path, "exec", "--json", request.prompt]
+        # Conservative default: read-only unless approval_policy allows writes.
+        sandbox_flag = []
+        if getattr(request, "approval_policy", "ask") in ("auto", "full"):
+            sandbox_flag = ["--full-auto"]
+        cmd = [path, "exec", "--json", *sandbox_flag, request.prompt]
+
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=request.workspace or None,

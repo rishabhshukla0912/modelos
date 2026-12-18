@@ -52,7 +52,12 @@ class ClaudeAdapter(ProviderAdapter):
         if not path:
             raise RuntimeError("claude binary not found")
 
-        cmd = [path, "-p", request.prompt, "--output-format", "stream-json", "--verbose"]
+        # Prefer explicit allowed tools; avoid --dangerously-skip-permissions by default.
+        allowed = []
+        if getattr(request, "approval_policy", "ask") in ("auto", "full"):
+            allowed = ["--allowedTools", "Read,Edit,Bash"]
+        cmd = [path, "-p", request.prompt, "--output-format", "stream-json", "--verbose", *allowed]
+
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=request.workspace or None,

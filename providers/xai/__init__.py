@@ -53,7 +53,12 @@ class GrokAdapter(ProviderAdapter):
         if not path:
             raise RuntimeError("grok binary not found")
 
-        cmd = [path, "-p", request.prompt, "--output-format", "streaming-json"]
+        # Default to non-always-approve; add --always-approve only when policy allows.
+        approve = []
+        if getattr(request, "approval_policy", "ask") in ("auto", "full"):
+            approve = ["--always-approve"]
+        cmd = [path, "-p", request.prompt, "--output-format", "streaming-json", *approve]
+
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=request.workspace or None,
