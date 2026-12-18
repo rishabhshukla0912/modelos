@@ -18,6 +18,7 @@ export default function Home() {
   const [usage, setUsage] = useState<any[]>([]);
   const [events, setEvents] = useState<string[]>([]);
   const [files, setFiles] = useState<string[]>([]);
+  const [fileContent, setFileContent] = useState<{path: string; content: string} | null>(null);
   const [loading, setLoading] = useState(false);
 
   const API = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
@@ -42,11 +43,23 @@ export default function Home() {
     } catch {}
   }
 
+  async function viewFile(path: string) {
+    if (!threadId) return;
+    try {
+      const r = await fetch(`${API}/worktrees/${threadId}/file?path=${encodeURIComponent(path)}`);
+      const data = await r.json();
+      setFileContent({ path, content: data.content || data.detail || "" });
+    } catch (e) {
+      setFileContent({ path, content: String(e) });
+    }
+  }
+
   async function runWorkflow() {
     setLoading(true);
     setResult(null);
     setEvents([]);
     setFiles([]);
+    setFileContent(null);
     try {
       const params = new URLSearchParams({
         prompt: prompt || "hello",
@@ -156,9 +169,20 @@ export default function Home() {
         </div>
         <div>
           <h3>Worktree files</h3>
-          <pre style={{ background: "#111", padding: "1rem", borderRadius: 6, overflow: "auto", maxHeight: 220, fontSize: "0.8rem" }}>
-            {files.length ? files.join("\n") : "No worktree or already cleaned up"}
-          </pre>
+          <div style={{ background: "#111", padding: "1rem", borderRadius: 6, overflow: "auto", maxHeight: 220, fontSize: "0.8rem" }}>
+            {files.length
+              ? files.map((f) => (
+                  <div key={f} style={{ cursor: "pointer", padding: "2px 0" }} onClick={() => viewFile(f)}>
+                    {f}
+                  </div>
+                ))
+              : "No worktree or already cleaned up"}
+          </div>
+          {fileContent && (
+            <pre style={{ background: "#1a1a1a", padding: "0.75rem", borderRadius: 6, marginTop: 8, maxHeight: 200, overflow: "auto", fontSize: "0.75rem" }}>
+              {fileContent.path}\n{fileContent.content}
+            </pre>
+          )}
         </div>
       </div>
 
