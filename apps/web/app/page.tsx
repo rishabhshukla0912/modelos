@@ -17,6 +17,7 @@ export default function Home() {
   const [threadId, setThreadId] = useState<string | null>(null);
   const [usage, setUsage] = useState<any[]>([]);
   const [events, setEvents] = useState<string[]>([]);
+  const [files, setFiles] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
 
   const API = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
@@ -33,10 +34,19 @@ export default function Home() {
     } catch {}
   }
 
+  async function loadFiles(tid: string) {
+    try {
+      const r = await fetch(`${API}/worktrees/${tid}/files`);
+      const data = await r.json();
+      setFiles(data.files || []);
+    } catch {}
+  }
+
   async function runWorkflow() {
     setLoading(true);
     setResult(null);
     setEvents([]);
+    setFiles([]);
     try {
       const params = new URLSearchParams({
         prompt: prompt || "hello",
@@ -48,10 +58,12 @@ export default function Home() {
       es.onmessage = (e) => {
         try {
           const data = JSON.parse(e.data);
-          setEvents((prev) => [...prev.slice(-50), JSON.stringify(data)]);
+          setEvents((prev) => [...prev.slice(-40), JSON.stringify(data)]);
           if (data.type === "workflow.finished") {
             setResult(data.data);
-            setThreadId(data.data?.thread_id || null);
+            const tid = data.data?.thread_id || null;
+            setThreadId(tid);
+            if (tid) loadFiles(tid);
             es.close();
             setLoading(false);
             loadUsage();
@@ -79,6 +91,7 @@ export default function Home() {
       });
       const data = await res.json();
       setResult(data);
+      if (threadId) loadFiles(threadId);
       setThreadId(null);
       loadUsage();
     } catch (e) {
@@ -91,10 +104,10 @@ export default function Home() {
   return (
     <main style={{ maxWidth: 1000, margin: "2rem auto", padding: "0 1rem", fontFamily: "system-ui" }}>
       <h1>ModelOS</h1>
-      <p style={{ color: "#aaa" }}>Local multi-model orchestration — live workflow feed</p>
+      <p style={{ color: "#aaa" }}>Local multi-model orchestration — live feed + worktree browser</p>
 
       <h2>Providers</h2>
-      <pre style={{ background: "#111", padding: "1rem", borderRadius: 6, overflow: "auto", maxHeight: 160 }}>
+      <pre style={{ background: "#111", padding: "1rem", borderRadius: 6, overflow: "auto", maxHeight: 140 }}>
         {JSON.stringify(providers, null, 2)}
       </pre>
 
@@ -134,10 +147,20 @@ export default function Home() {
         </div>
       )}
 
-      <h3>Live events</h3>
-      <pre style={{ background: "#111", padding: "1rem", borderRadius: 6, overflow: "auto", maxHeight: 240, fontSize: "0.85rem" }}>
-        {events.length ? events.join("\n") : "No events yet…"}
-      </pre>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1rem", marginTop: "1rem" }}>
+        <div>
+          <h3>Live events</h3>
+          <pre style={{ background: "#111", padding: "1rem", borderRadius: 6, overflow: "auto", maxHeight: 220, fontSize: "0.8rem" }}>
+            {events.length ? events.join("\n") : "No events yet…"}
+          </pre>
+        </div>
+        <div>
+          <h3>Worktree files</h3>
+          <pre style={{ background: "#111", padding: "1rem", borderRadius: 6, overflow: "auto", maxHeight: 220, fontSize: "0.8rem" }}>
+            {files.length ? files.join("\n") : "No worktree or already cleaned up"}
+          </pre>
+        </div>
+      </div>
 
       {result && (
         <>
@@ -150,7 +173,7 @@ export default function Home() {
 
       <h2>Usage ledger</h2>
       <button onClick={loadUsage} style={{ marginBottom: 8 }}>Refresh</button>
-      <pre style={{ background: "#111", padding: "1rem", borderRadius: 6, overflow: "auto", maxHeight: 200 }}>
+      <pre style={{ background: "#111", padding: "1rem", borderRadius: 6, overflow: "auto", maxHeight: 180 }}>
         {JSON.stringify(usage, null, 2)}
       </pre>
     </main>
