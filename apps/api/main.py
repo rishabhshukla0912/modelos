@@ -135,7 +135,7 @@ async def list_providers():
 
 @app.post("/workflows/run")
 async def run_workflow(req: WorkflowRequest):
-    """Run the full LangGraph workflow (route + worktree + execute)."""
+    """Run the full LangGraph workflow (route + worktree + approval + execute)."""
     try:
         state = await run_task(
             prompt=req.prompt,
@@ -148,6 +148,8 @@ async def run_workflow(req: WorkflowRequest):
             "selected_provider": state.get("selected_provider"),
             "session_id": state.get("session_id"),
             "worktree_path": state.get("worktree_path"),
+            "approved": state.get("approved"),
+            "approval_note": state.get("approval_note"),
             "result": state.get("result"),
             "error": state.get("error"),
             "event_count": len(state.get("events") or []),
