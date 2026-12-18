@@ -12,7 +12,7 @@ from typing import TypedDict
 try:
     from langgraph.graph import StateGraph, START, END
     from langgraph.types import interrupt, Command
-    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.checkpoint.sqlite import SqliteSaver
     HAS_LANGGRAPH = True
 except ImportError:
     HAS_LANGGRAPH = False
@@ -20,7 +20,7 @@ except ImportError:
     START = END = None  # type: ignore
     interrupt = None  # type: ignore
     Command = None  # type: ignore
-    MemorySaver = None  # type: ignore
+    SqliteSaver = None  # type: ignore
 
 from providers.base import AgentRequest
 from providers.openai import CodexAdapter
@@ -192,8 +192,17 @@ def build_graph(checkpointer=None):
     return graph.compile(checkpointer=checkpointer)
 
 
-_CHECKPOINTER = MemorySaver() if HAS_LANGGRAPH and MemorySaver else None
-_APP = build_graph(_CHECKPOINTER) if HAS_LANGGRAPH else None
+# Persistent SQLite checkpointer (survives process restarts)
+# Default path can be overridden with MODELOS_CHECKPOINT_DB
+_CHECKPOINT_DB = os.getenv("MODELOS_CHECKPOINT_DB", "./modelos_checkpoints.db")
+_CHECKPOINTER = None
+_APP = None
+
+if HAS_LANGGRAPH and SqliteSaver is not None:
+    import sqlite3
+    _conn = sqlite3.connect(_CHECKPOINT_DB, check_same_thread=False)
+    _CHECKPOINTER = SqliteSaver(_conn)
+    _APP = build_graph(_CHECKPOINTER)
 
 
 async def run_task(
