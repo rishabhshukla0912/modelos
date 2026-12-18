@@ -1,6 +1,7 @@
-"""Improved Codex adapter with real version probing."""
+"""Codex adapter using non-interactive `codex exec`."""
 
 import asyncio
+import json
 from typing import AsyncIterator
 
 from providers.base import AgentEvent, AgentRequest, ProviderAdapter
@@ -21,18 +22,18 @@ class CodexAdapter(ProviderAdapter):
 
     def __init__(self, binary: str = "codex"):
         self.binary = binary
-        self._sessions: dict[str, asyncio.Task] = {}
+        self._processes: dict[str, asyncio.subprocess.Process] = {}
 
     async def health(self) -> dict:
         path = await which(self.binary)
         if not path:
             return {"status": "missing", "binary": self.binary}
         result = await run_command([path, "--version"])
-        version = result.stdout.strip() or result.stderr.strip() or "unknown"
+        version = (result.stdout or result.stderr or "").strip().split("\n")[0] or "unknown"
         return {
             "status": "ok" if result.returncode == 0 else "error",
             "binary": path,
-            "version": version.split("\n")[0],
+            "version": version,
         }
 
     async def authenticate(self) -> dict:
@@ -42,23 +43,63 @@ class CodexAdapter(ProviderAdapter):
         return {
             "authenticated": None,
             "method": "native",
-            "detail": "auth probe not yet implemented; run `codex login` manually",
+            "detail": "run `codex login` or check status manually; adapter does not extract credentials",
         }
 
     async def start(self, request: AgentRequest) -> str:
         session_id = f"codex-{request.task_id[:8]}"
+        path = await which(self.binary)
+        if not path:
+            raise RuntimeError("codex binary not found")
+
+        cmd = [path, "exec", "--json", request.prompt]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=request.workspace or None,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        self._processes[session_id] = proc
         return session_id
 
     async def stream(self, session_id: str) -> AsyncIterator[AgentEvent]:
+        proc = self._processes.get(session_id)
+        if not proc or not proc.stdout:
+            yield AgentEvent("session.failed", {"error": "no active process"})
+            return
+
         yield AgentEvent("session.started", {"session_id": session_id, "provider": self.name})
-        await asyncio.sleep(0.1)
-        yield AgentEvent("message.delta", {"text": "[Codex adapter ready — replace with real stream]"})
-        yield AgentEvent("session.completed", {"session_id": session_id})
+
+        try:
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                text = line.decode(errors="replace").rstrip()
+                if not text:
+                    continue
+                try:
+                    data = json.loads(text)
+                    event_type = data.get("type") or data.get("event") or "message.delta"
+                    yield AgentEvent(event_type, data)
+                except json.JSONDecodeError:
+                    yield AgentEvent("message.delta", {"text": text})
+        except Exception as e:
+            yield AgentEvent("session.failed", {"error": str(e)})
+        finally:
+            if proc.returncode is None:
+                proc.terminate()
+            self._processes.pop(session_id, None)
+            yield AgentEvent("session.completed", {"session_id": session_id})
 
     async def interrupt(self, session_id: str) -> None:
-        task = self._sessions.pop(session_id, None)
-        if task:
-            task.cancel()
+        proc = self._processes.pop(session_id, None)
+        if proc and proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                proc.kill()
 
     async def get_usage(self) -> dict:
         return {
