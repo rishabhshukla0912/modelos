@@ -11,13 +11,16 @@ from typing import TypedDict
 
 try:
     from langgraph.graph import StateGraph, START, END
-    from langgraph.types import interrupt
+    from langgraph.types import interrupt, Command
+    from langgraph.checkpoint.memory import MemorySaver
     HAS_LANGGRAPH = True
 except ImportError:
     HAS_LANGGRAPH = False
     StateGraph = None  # type: ignore
     START = END = None  # type: ignore
     interrupt = None  # type: ignore
+    Command = None  # type: ignore
+    MemorySaver = None  # type: ignore
 
 from providers.base import AgentRequest
 from providers.openai import CodexAdapter
@@ -51,7 +54,6 @@ ADAPTERS = {
 
 
 def route_task(state: TaskState) -> TaskState:
-    """Rule-based router. Prefer explicit choice; fall back to keyword."""
     preferred = state.get("preferred_provider")
     prompt = (state.get("prompt") or "").lower()
 
@@ -70,7 +72,6 @@ def route_task(state: TaskState) -> TaskState:
 
 
 async def prepare_workspace(state: TaskState) -> TaskState:
-    """If workspace is a git repo, create an isolated worktree for this task."""
     workspace = state.get("workspace") or "."
     task_id = state.get("task_id") or "task"
     short = task_id[:8]
@@ -93,11 +94,6 @@ async def prepare_workspace(state: TaskState) -> TaskState:
 
 
 async def approval_gate(state: TaskState) -> TaskState:
-    """Approval gate.
-
-    - "auto" / "full": auto-approve
-    - "ask": interrupt the graph so a human can resume with an approval decision
-    """
     policy = (state.get("approval_policy") or "ask").lower()
     if policy in ("auto", "full"):
         return {**state, "approved": True, "approval_note": "auto-approved by policy"}
@@ -122,7 +118,6 @@ async def approval_gate(state: TaskState) -> TaskState:
 
 
 async def execute_via_adapter(state: TaskState) -> TaskState:
-    """Launch the selected provider adapter and collect events into a result."""
     if state.get("approved") is False:
         return {**state, "result": "[skipped — not approved]", "error": "rejected"}
 
@@ -165,7 +160,6 @@ async def execute_via_adapter(state: TaskState) -> TaskState:
 
 
 async def cleanup_workspace(state: TaskState) -> TaskState:
-    """Remove the temporary worktree if one was created."""
     worktree = state.get("worktree_path")
     if not worktree:
         return {**state, "cleaned_up": True}
@@ -177,7 +171,7 @@ async def cleanup_workspace(state: TaskState) -> TaskState:
     return {**state, "cleaned_up": False}
 
 
-def build_graph():
+def build_graph(checkpointer=None):
     if not HAS_LANGGRAPH:
         raise RuntimeError("langgraph not installed. pip install langgraph")
 
@@ -195,7 +189,11 @@ def build_graph():
     graph.add_edge("execute", "cleanup")
     graph.add_edge("cleanup", END)
 
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)
+
+
+_CHECKPOINTER = MemorySaver() if HAS_LANGGRAPH and MemorySaver else None
+_APP = build_graph(_CHECKPOINTER) if HAS_LANGGRAPH else None
 
 
 async def run_task(
@@ -203,25 +201,52 @@ async def run_task(
     preferred_provider: str | None = None,
     workspace: str = ".",
     approval_policy: str = "ask",
-) -> TaskState:
-    """Convenience runner. Returns the final TaskState.
-
-    Note: when approval_policy is \"ask\", the graph may interrupt.
-    Use a checkpointer + thread_id and resume for full interrupt support.
-    """
-    if not HAS_LANGGRAPH:
+    thread_id: str | None = None,
+) -> dict:
+    if not HAS_LANGGRAPH or _APP is None:
         return {
-            "prompt": prompt,
-            "preferred_provider": preferred_provider,
-            "selected_provider": preferred_provider or "openai",
+            "status": "error",
+            "error": "langgraph not installed",
             "result": "langgraph not installed — install to enable workflow",
-            "error": "langgraph missing",
         }
 
-    app = build_graph()
-    return await app.ainvoke({
-        "prompt": prompt,
-        "preferred_provider": preferred_provider,
-        "workspace": workspace,
-        "approval_policy": approval_policy,
-    })
+    tid = thread_id or str(uuid.uuid4())
+    config = {"configurable": {"thread_id": tid}}
+
+    result = await _APP.ainvoke(
+        {
+            "prompt": prompt,
+            "preferred_provider": preferred_provider,
+            "workspace": workspace,
+            "approval_policy": approval_policy,
+        },
+        config=config,
+    )
+
+    snapshot = await _APP.aget_state(config)
+    interrupted = bool(snapshot.next)
+
+    return {
+        "status": "interrupted" if interrupted else "completed",
+        "thread_id": tid,
+        "state": result,
+        "next": list(snapshot.next) if interrupted else [],
+    }
+
+
+async def resume_task(thread_id: str, approved: bool) -> dict:
+    if not HAS_LANGGRAPH or _APP is None or Command is None:
+        return {"status": "error", "error": "langgraph not available"}
+
+    config = {"configurable": {"thread_id": thread_id}}
+    result = await _APP.ainvoke(Command(resume={"approved": approved}), config=config)
+
+    snapshot = await _APP.aget_state(config)
+    interrupted = bool(snapshot.next)
+
+    return {
+        "status": "interrupted" if interrupted else "completed",
+        "thread_id": thread_id,
+        "state": result,
+        "next": list(snapshot.next) if interrupted else [],
+    }

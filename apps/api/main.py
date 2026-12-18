@@ -16,7 +16,7 @@ from providers.openai import CodexAdapter
 from providers.anthropic import ClaudeAdapter
 from providers.xai import GrokAdapter
 from providers.base import AgentRequest
-from engine.workflows import run_task
+from engine.workflows import run_task, resume_task
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./modelos.db")
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
@@ -63,6 +63,10 @@ class WorkflowRequest(BaseModel):
     preferred_provider: str | None = None
     workspace: str = "."
     approval_policy: str = "ask"
+
+
+class ResumeRequest(BaseModel):
+    approved: bool
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -135,15 +139,18 @@ async def list_providers():
 
 @app.post("/workflows/run")
 async def run_workflow(req: WorkflowRequest):
-    """Run the full LangGraph workflow (route + worktree + approval + execute)."""
+    """Start the LangGraph workflow. May return status=interrupted for approval."""
     try:
-        state = await run_task(
+        result = await run_task(
             prompt=req.prompt,
             preferred_provider=req.preferred_provider,
             workspace=req.workspace,
             approval_policy=req.approval_policy,
         )
+        state = result.get("state") or {}
         return {
+            "status": result.get("status"),
+            "thread_id": result.get("thread_id"),
             "task_id": state.get("task_id"),
             "selected_provider": state.get("selected_provider"),
             "session_id": state.get("session_id"),
@@ -151,8 +158,34 @@ async def run_workflow(req: WorkflowRequest):
             "approved": state.get("approved"),
             "approval_note": state.get("approval_note"),
             "result": state.get("result"),
-            "error": state.get("error"),
+            "error": state.get("error") or result.get("error"),
             "event_count": len(state.get("events") or []),
+            "next": result.get("next"),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/workflows/{thread_id}/resume")
+async def resume_workflow(thread_id: str, req: ResumeRequest):
+    """Resume an interrupted workflow with an approval decision."""
+    try:
+        result = await resume_task(thread_id, req.approved)
+        state = result.get("state") or {}
+        return {
+            "status": result.get("status"),
+            "thread_id": result.get("thread_id"),
+            "task_id": state.get("task_id"),
+            "selected_provider": state.get("selected_provider"),
+            "session_id": state.get("session_id"),
+            "worktree_path": state.get("worktree_path"),
+            "approved": state.get("approved"),
+            "approval_note": state.get("approval_note"),
+            "result": state.get("result"),
+            "error": state.get("error") or result.get("error"),
+            "event_count": len(state.get("events") or []),
+            "cleaned_up": state.get("cleaned_up"),
+            "next": result.get("next"),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
