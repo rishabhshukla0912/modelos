@@ -1,7 +1,7 @@
 """LangGraph workflow for ModelOS.
 
 Supervisor routes a task, optionally creates a Git worktree for isolation,
-then the execute node launches the matching provider adapter.
+runs an approval gate, then the execute node launches the matching provider adapter.
 """
 
 import os
@@ -32,6 +32,8 @@ class TaskState(TypedDict, total=False):
     selected_provider: str
     session_id: str
     worktree_path: str | None
+    approved: bool
+    approval_note: str | None
     result: str
     events: list[dict]
     error: str | None
@@ -86,6 +88,23 @@ async def prepare_workspace(state: TaskState) -> TaskState:
         return {**state, "worktree_path": None, "error": result.get("stderr") or "worktree failed"}
 
 
+async def approval_gate(state: TaskState) -> TaskState:
+    """Approval gate.
+
+    - policy "auto" or "full": auto-approve
+    - policy "ask" or missing: mark as needing approval (currently proceeds with note;
+      replace with LangGraph interrupt() for real pause + human resume)
+    """
+    policy = (state.get("approval_policy") or "ask").lower()
+    if policy in ("auto", "full"):
+        return {**state, "approved": True, "approval_note": "auto-approved by policy"}
+    return {
+        **state,
+        "approved": False,
+        "approval_note": "approval requested (stub — proceeding for PoC; wire interrupt for real pause)",
+    }
+
+
 async def execute_via_adapter(state: TaskState) -> TaskState:
     """Launch the selected provider adapter and collect events into a result."""
     provider_name = state.get("selected_provider")
@@ -133,11 +152,13 @@ def build_graph():
     graph = StateGraph(TaskState)
     graph.add_node("route", route_task)
     graph.add_node("prepare_workspace", prepare_workspace)
+    graph.add_node("approval_gate", approval_gate)
     graph.add_node("execute", execute_via_adapter)
 
     graph.add_edge(START, "route")
     graph.add_edge("route", "prepare_workspace")
-    graph.add_edge("prepare_workspace", "execute")
+    graph.add_edge("prepare_workspace", "approval_gate")
+    graph.add_edge("approval_gate", "execute")
     graph.add_edge("execute", END)
 
     return graph.compile()
