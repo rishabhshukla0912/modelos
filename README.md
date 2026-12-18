@@ -5,16 +5,13 @@ Coordinates native Codex, Claude Code, and Grok tools through one local interfac
 
 ## Current status
 
-Runnable integration-layer core:
-
-- Provider adapter contract
-- Real binary detection + version probing
-- Session persistence (SQLite)
-- Minimal browser UI at `/`
-- WebSocket event streaming at `/ws/{session_id}`
+- Provider adapters that launch official CLIs (`codex exec`, `claude -p`, `grok -p`)
+- Safer sandbox / approval defaults (read-oriented unless policy is auto/full)
+- LangGraph workflow scaffold (`engine/workflows`)
+- Git worktree helpers (`runtime/git`)
+- FastAPI + minimal browser UI + Next.js frontend
+- SQLite session/event persistence
 - Explicit “unavailable” usage reporting
-
-Full LangGraph workflows, Git worktrees, approval policies, and production UI are still ahead.
 
 ## Quick start
 
@@ -22,41 +19,33 @@ Full LangGraph workflows, Git worktrees, approval policies, and production UI ar
 git clone https://github.com/rishabhshukla0912/modelos.git
 cd modelos
 python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
+source .venv/bin/activate
 pip install -e ".[dev]"
 cp .env.example .env
 
-# Optional: ensure official CLIs are installed and logged in
-# codex, claude, grok
-
+# Backend
 uvicorn apps.api.main:app --reload --host 127.0.0.1 --port 8000
+
+# Frontend (optional)
+cd apps/web && npm install && NEXT_PUBLIC_API_URL=http://127.0.0.1:8000 npm run dev
 ```
 
-Open http://127.0.0.1:8000
+## Key modules
 
-## Endpoints
+| Path | Purpose |
+|------|---------|
+| `providers/` | Codex / Claude / Grok adapters |
+| `engine/workflows/` | LangGraph supervisor scaffold |
+| `runtime/git/` | Worktree isolation helpers |
+| `runtime/process/` | Process launch/stream utilities |
+| `apps/api/` | FastAPI backend |
+| `apps/web/` | Next.js frontend |
 
-| Method | Path | Purpose |
-|--------|------|---------|
-| GET | `/` | Minimal UI |
-| GET | `/health` | Liveness |
-| GET | `/providers` | Tool detection + auth status |
-| POST | `/tasks` | Start a session |
-| POST | `/tasks/{session_id}/interrupt` | Interrupt |
-| WS | `/ws/{session_id}` | Normalized event stream |
+## Next
 
-## Provider setup
-
-Authenticate each official tool independently. ModelOS never stores or extracts credentials.
-
-## Next milestones
-
-1. Replace stub streams with real Codex App Server / Claude Code / Grok ACP integrations.
-2. Add LangGraph supervisor + approval nodes.
-3. Git worktree isolation.
-4. Full Next.js frontend.
-5. Usage ledger dashboard.
-
-See `docs/integration-layer.md` for implementation notes.
+- Wire LangGraph nodes to real adapter calls
+- Integrate worktrees into task start
+- Add approval nodes and usage ledger
+- Expand Next.js UI (streaming, approvals)
 
 **License:** MIT
