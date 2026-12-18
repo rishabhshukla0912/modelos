@@ -1,7 +1,8 @@
 """LangGraph workflow for ModelOS.
 
 Supervisor routes a task, optionally creates a Git worktree for isolation,
-runs an approval gate, then the execute node launches the matching provider adapter.
+runs an approval gate (with optional interrupt), executes via the provider
+adapter, then cleans up the worktree.
 """
 
 import os
@@ -10,17 +11,19 @@ from typing import TypedDict
 
 try:
     from langgraph.graph import StateGraph, START, END
+    from langgraph.types import interrupt
     HAS_LANGGRAPH = True
 except ImportError:
     HAS_LANGGRAPH = False
     StateGraph = None  # type: ignore
     START = END = None  # type: ignore
+    interrupt = None  # type: ignore
 
 from providers.base import AgentRequest
 from providers.openai import CodexAdapter
 from providers.anthropic import ClaudeAdapter
 from providers.xai import GrokAdapter
-from runtime.git import is_git_repo, create_worktree
+from runtime.git import is_git_repo, create_worktree, remove_worktree
 
 
 class TaskState(TypedDict, total=False):
@@ -37,6 +40,7 @@ class TaskState(TypedDict, total=False):
     result: str
     events: list[dict]
     error: str | None
+    cleaned_up: bool
 
 
 ADAPTERS = {
@@ -91,22 +95,37 @@ async def prepare_workspace(state: TaskState) -> TaskState:
 async def approval_gate(state: TaskState) -> TaskState:
     """Approval gate.
 
-    - policy "auto" or "full": auto-approve
-    - policy "ask" or missing: mark as needing approval (currently proceeds with note;
-      replace with LangGraph interrupt() for real pause + human resume)
+    - "auto" / "full": auto-approve
+    - "ask": interrupt the graph so a human can resume with an approval decision
     """
     policy = (state.get("approval_policy") or "ask").lower()
     if policy in ("auto", "full"):
         return {**state, "approved": True, "approval_note": "auto-approved by policy"}
+
+    if HAS_LANGGRAPH and interrupt is not None:
+        decision = interrupt({
+            "type": "approval_required",
+            "task_id": state.get("task_id"),
+            "prompt": state.get("prompt"),
+            "provider": state.get("selected_provider"),
+            "worktree": state.get("worktree_path"),
+        })
+        approved = bool(decision.get("approved")) if isinstance(decision, dict) else bool(decision)
+        note = "approved by human" if approved else "rejected by human"
+        return {**state, "approved": approved, "approval_note": note}
+
     return {
         **state,
         "approved": False,
-        "approval_note": "approval requested (stub — proceeding for PoC; wire interrupt for real pause)",
+        "approval_note": "approval requested (interrupt unavailable — proceeding for PoC)",
     }
 
 
 async def execute_via_adapter(state: TaskState) -> TaskState:
     """Launch the selected provider adapter and collect events into a result."""
+    if state.get("approved") is False:
+        return {**state, "result": "[skipped — not approved]", "error": "rejected"}
+
     provider_name = state.get("selected_provider")
     adapter = ADAPTERS.get(provider_name or "")
     if not adapter:
@@ -145,6 +164,19 @@ async def execute_via_adapter(state: TaskState) -> TaskState:
         return {**state, "error": str(e), "result": ""}
 
 
+async def cleanup_workspace(state: TaskState) -> TaskState:
+    """Remove the temporary worktree if one was created."""
+    worktree = state.get("worktree_path")
+    if not worktree:
+        return {**state, "cleaned_up": True}
+
+    repo_root = worktree.split("/.modelos/worktrees/")[0] if "/.modelos/worktrees/" in worktree else None
+    if repo_root and await is_git_repo(repo_root):
+        result = await remove_worktree(repo_root, worktree, force=True)
+        return {**state, "cleaned_up": result.get("ok", False)}
+    return {**state, "cleaned_up": False}
+
+
 def build_graph():
     if not HAS_LANGGRAPH:
         raise RuntimeError("langgraph not installed. pip install langgraph")
@@ -154,12 +186,14 @@ def build_graph():
     graph.add_node("prepare_workspace", prepare_workspace)
     graph.add_node("approval_gate", approval_gate)
     graph.add_node("execute", execute_via_adapter)
+    graph.add_node("cleanup", cleanup_workspace)
 
     graph.add_edge(START, "route")
     graph.add_edge("route", "prepare_workspace")
     graph.add_edge("prepare_workspace", "approval_gate")
     graph.add_edge("approval_gate", "execute")
-    graph.add_edge("execute", END)
+    graph.add_edge("execute", "cleanup")
+    graph.add_edge("cleanup", END)
 
     return graph.compile()
 
@@ -170,7 +204,11 @@ async def run_task(
     workspace: str = ".",
     approval_policy: str = "ask",
 ) -> TaskState:
-    """Convenience runner. Returns the final TaskState."""
+    """Convenience runner. Returns the final TaskState.
+
+    Note: when approval_policy is \"ask\", the graph may interrupt.
+    Use a checkpointer + thread_id and resume for full interrupt support.
+    """
     if not HAS_LANGGRAPH:
         return {
             "prompt": prompt,
