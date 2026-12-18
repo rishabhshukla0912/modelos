@@ -1,9 +1,10 @@
 """LangGraph workflow for ModelOS.
 
-Supervisor routes a task, then the execute node launches the matching
-provider adapter (Codex / Claude / Grok) and collects the result.
+Supervisor routes a task, optionally creates a Git worktree for isolation,
+then the execute node launches the matching provider adapter.
 """
 
+import os
 import uuid
 from typing import TypedDict
 
@@ -19,6 +20,7 @@ from providers.base import AgentRequest
 from providers.openai import CodexAdapter
 from providers.anthropic import ClaudeAdapter
 from providers.xai import GrokAdapter
+from runtime.git import is_git_repo, create_worktree
 
 
 class TaskState(TypedDict, total=False):
@@ -29,6 +31,7 @@ class TaskState(TypedDict, total=False):
     approval_policy: str
     selected_provider: str
     session_id: str
+    worktree_path: str | None
     result: str
     events: list[dict]
     error: str | None
@@ -60,6 +63,29 @@ def route_task(state: TaskState) -> TaskState:
     return {**state, "selected_provider": selected, "task_id": state.get("task_id") or str(uuid.uuid4())}
 
 
+async def prepare_workspace(state: TaskState) -> TaskState:
+    """If workspace is a git repo, create an isolated worktree for this task."""
+    workspace = state.get("workspace") or "."
+    task_id = state.get("task_id") or "task"
+    short = task_id[:8]
+
+    if not await is_git_repo(workspace):
+        return {**state, "worktree_path": None}
+
+    worktrees_root = os.path.join(workspace, ".modelos", "worktrees")
+    os.makedirs(worktrees_root, exist_ok=True)
+    worktree_path = os.path.join(worktrees_root, f"wt-{short}")
+
+    if os.path.exists(worktree_path):
+        worktree_path = os.path.join(worktrees_root, f"wt-{short}-{uuid.uuid4().hex[:4]}")
+
+    result = await create_worktree(workspace, worktree_path, branch=f"modelos/{short}")
+    if result.get("ok"):
+        return {**state, "worktree_path": worktree_path, "workspace": worktree_path}
+    else:
+        return {**state, "worktree_path": None, "error": result.get("stderr") or "worktree failed"}
+
+
 async def execute_via_adapter(state: TaskState) -> TaskState:
     """Launch the selected provider adapter and collect events into a result."""
     provider_name = state.get("selected_provider")
@@ -67,10 +93,12 @@ async def execute_via_adapter(state: TaskState) -> TaskState:
     if not adapter:
         return {**state, "error": f"unknown provider: {provider_name}", "result": ""}
 
+    workspace = state.get("worktree_path") or state.get("workspace") or "."
+
     request = AgentRequest(
         task_id=state["task_id"],
         prompt=state.get("prompt") or "",
-        workspace=state.get("workspace") or ".",
+        workspace=workspace,
         mode="execute",
         approval_policy=state.get("approval_policy") or "ask",
     )
@@ -104,10 +132,12 @@ def build_graph():
 
     graph = StateGraph(TaskState)
     graph.add_node("route", route_task)
+    graph.add_node("prepare_workspace", prepare_workspace)
     graph.add_node("execute", execute_via_adapter)
 
     graph.add_edge(START, "route")
-    graph.add_edge("route", "execute")
+    graph.add_edge("route", "prepare_workspace")
+    graph.add_edge("prepare_workspace", "execute")
     graph.add_edge("execute", END)
 
     return graph.compile()

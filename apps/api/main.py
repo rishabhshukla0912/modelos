@@ -16,6 +16,7 @@ from providers.openai import CodexAdapter
 from providers.anthropic import ClaudeAdapter
 from providers.xai import GrokAdapter
 from providers.base import AgentRequest
+from engine.workflows import run_task
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./modelos.db")
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
@@ -55,6 +56,13 @@ class TaskRequest(BaseModel):
     provider: str
     workspace: str = "."
     mode: str = "execute"
+
+
+class WorkflowRequest(BaseModel):
+    prompt: str
+    preferred_provider: str | None = None
+    workspace: str = "."
+    approval_policy: str = "ask"
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -125,6 +133,29 @@ async def list_providers():
     return results
 
 
+@app.post("/workflows/run")
+async def run_workflow(req: WorkflowRequest):
+    """Run the full LangGraph workflow (route + worktree + execute)."""
+    try:
+        state = await run_task(
+            prompt=req.prompt,
+            preferred_provider=req.preferred_provider,
+            workspace=req.workspace,
+            approval_policy=req.approval_policy,
+        )
+        return {
+            "task_id": state.get("task_id"),
+            "selected_provider": state.get("selected_provider"),
+            "session_id": state.get("session_id"),
+            "worktree_path": state.get("worktree_path"),
+            "result": state.get("result"),
+            "error": state.get("error"),
+            "event_count": len(state.get("events") or []),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/tasks")
 async def start_task(req: TaskRequest):
     adapter = ADAPTERS.get(req.provider)
@@ -165,7 +196,6 @@ async def interrupt_task(session_id: str):
 @app.websocket("/ws/{session_id}")
 async def websocket_events(websocket: WebSocket, session_id: str):
     await websocket.accept()
-    # Find which adapter owns this session prefix
     provider = session_id.split("-", 1)[0] if "-" in session_id else None
     adapter = ADAPTERS.get(provider)
     if not adapter:
@@ -175,7 +205,6 @@ async def websocket_events(websocket: WebSocket, session_id: str):
     try:
         async for event in adapter.stream(session_id):
             await websocket.send_json({"event_type": event.event_type, "content": event.content})
-            # Persist
             db = SessionLocal()
             try:
                 db.add(AgentEventRecord(
