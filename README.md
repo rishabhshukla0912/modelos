@@ -7,7 +7,7 @@ Coordinates native Codex, Claude Code, and Grok tools through one local interfac
 
 - Provider adapters that launch official CLIs (`codex exec`, `claude -p`, `grok -p`)
 - Safer sandbox / approval defaults (read-oriented unless policy is auto/full)
-- LangGraph workflow scaffold (`engine/workflows`)
+- LangGraph workflow that routes and **executes** via real adapters (`engine/workflows`)
 - Git worktree helpers (`runtime/git`)
 - FastAPI + minimal browser UI + Next.js frontend
 - SQLite session/event persistence
@@ -35,7 +35,7 @@ cd apps/web && npm install && NEXT_PUBLIC_API_URL=http://127.0.0.1:8000 npm run 
 | Path | Purpose |
 |------|---------|
 | `providers/` | Codex / Claude / Grok adapters |
-| `engine/workflows/` | LangGraph supervisor scaffold |
+| `engine/workflows/` | LangGraph supervisor that executes via adapters |
 | `runtime/git/` | Worktree isolation helpers |
 | `runtime/process/` | Process launch/stream utilities |
 | `apps/api/` | FastAPI backend |
@@ -43,9 +43,9 @@ cd apps/web && npm install && NEXT_PUBLIC_API_URL=http://127.0.0.1:8000 npm run 
 
 ## Next
 
-- Wire LangGraph nodes to real adapter calls
 - Integrate worktrees into task start
 - Add approval nodes and usage ledger
 - Expand Next.js UI (streaming, approvals)
+- Replace rule-based router with an LLM if desired
 
 **License:** MIT
