@@ -1,51 +1,49 @@
-# ModelOS — Local Multi-Model AI Orchestration Platform
+# ModelOS
 
-**Architecture-aligned implementation**  
-Coordinates native Codex, Claude Code, and Grok tools through one local interface.
+Local orchestration for the native Codex, Claude Code, and Grok CLIs.
 
-## Current status
+The console talks to a localhost API. The API launches the official CLIs, keeps projects and turns in SQLite, and never stores credentials.
 
-- Provider adapters that launch official CLIs (`codex exec`, `claude -p`, `grok -p`)
-- Safer sandbox / approval defaults (read-oriented unless policy is auto/full)
-- LangGraph workflow that routes and **executes** via real adapters (`engine/workflows`)
-- Git worktree helpers (`runtime/git`)
-- FastAPI + minimal browser UI + Next.js frontend
-- SQLite session/event persistence
-- Explicit “unavailable” usage reporting
+## What is implemented
 
-## Quick start
+- Provider adapters (`codex exec`, `claude -p`, `grok -p`) with a native login probe that returns a boolean, not credentials
+- Capability-aware routing, with an operator override
+- LangGraph workflow: route, worktree, approval interrupt, execute, cleanup, SQLite checkpointer
+- Sequential multi-agent run with one retry per step
+- Projects, shared history, and handoff that carries prior turns
+- Registered git repos, worktree file list, side-by-side diff, rollback
+- Usage ledger that stays null when the CLI does not emit tokens
+- Recover endpoint that re-runs on the existing worktree after a drop
+- Operator console that uses the API when it is up, and a local simulation when it is not
+
+Not in this build: Codex App Server and Grok ACP transports. The adapter contract is stable so those can replace the CLI launch later.
+
+## Install
 
 ```bash
 git clone https://github.com/rishabhshukla0912/modelos.git
 cd modelos
-python -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-cp .env.example .env
-
-# Backend
-uvicorn apps.api.main:app --reload --host 127.0.0.1 --port 8000
-
-# Frontend (optional)
-cd apps/web && npm install && NEXT_PUBLIC_API_URL=http://127.0.0.1:8000 npm run dev
+bash scripts/install.sh
 ```
 
-## Key modules
+## Run
 
-| Path | Purpose |
-|------|---------|
-| `providers/` | Codex / Claude / Grok adapters |
-| `engine/workflows/` | LangGraph supervisor that executes via adapters |
-| `runtime/git/` | Worktree isolation helpers |
-| `runtime/process/` | Process launch/stream utilities |
-| `apps/api/` | FastAPI backend |
-| `apps/web/` | Next.js frontend |
+```bash
+source .venv/bin/activate
+uvicorn apps.api.main:app --reload --host 127.0.0.1 --port 8000
+```
 
-## Next
+In another terminal:
 
-- Integrate worktrees into task start
-- Add approval nodes and usage ledger
-- Expand Next.js UI (streaming, approvals)
-- Replace rule-based router with an LLM if desired
+```bash
+cd apps/web
+NEXT_PUBLIC_API_URL=http://127.0.0.1:8000 npm run dev
+```
 
-**License:** MIT
+Authenticate each CLI yourself (`codex login`, `claude`, `grok`). ModelOS only probes status.
+
+## Tests
+
+```bash
+pytest
+```

@@ -1,20 +1,13 @@
-# Integration layer notes
+# Integration layer
 
-## Proving the adapters
+The current transport is the official non-interactive CLI for each provider.
 
-1. Install official CLIs and authenticate them outside ModelOS.
-2. Replace stub `health()` and `authenticate()` methods with real version checks
-   and non-secret auth probes.
-3. Implement `start()` / `stream()` using the provider’s supported protocol
-   (Codex App Server, Claude Code structured output, Grok ACP).
-4. Normalize every provider event into the vocabulary in
-   `observability/events/`.
-5. Add a failure-injection test: kill the provider process mid-stream and
-   confirm task state is preserved.
+Codex App Server and Grok ACP are the next transports. They sit behind the same `ProviderAdapter` contract (`health`, `authenticate`, `start`, `stream`, `interrupt`, `get_usage`). Replacing the subprocess launch does not change the API or the console.
 
-## Safety checklist
+## Auth
 
-- Never log raw tokens or credentials.
-- Bind only to 127.0.0.1.
-- Require explicit workspace registration before any file or terminal access.
-- Keep approval policies in front of destructive commands.
+`authenticate()` runs a native status command and returns `authenticated: true | false | null`. It does not return command output, tokens, or account identifiers.
+
+## Recovery
+
+If a provider process dies, the run is marked failed and the worktree is kept. `POST /workflows/{thread_id}/recover` starts execute again on that worktree. It does not create a second tree.
