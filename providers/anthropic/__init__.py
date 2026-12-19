@@ -4,7 +4,7 @@ import asyncio
 import json
 from typing import AsyncIterator
 
-from providers.base import AgentEvent, AgentRequest, ProviderAdapter
+from providers.base import AgentEvent, AgentRequest, ProviderAdapter, probe_auth
 from runtime.process import run_command, which
 
 
@@ -40,11 +40,7 @@ class ClaudeAdapter(ProviderAdapter):
         path = await which(self.binary)
         if not path:
             return {"authenticated": False, "method": "native", "detail": "binary missing"}
-        return {
-            "authenticated": None,
-            "method": "native",
-            "detail": "run `claude` and complete login; adapter does not extract credentials",
-        }
+        return await probe_auth(path, ["auth", "status"])
 
     async def start(self, request: AgentRequest) -> str:
         session_id = f"claude-{request.task_id[:8]}"
@@ -52,7 +48,6 @@ class ClaudeAdapter(ProviderAdapter):
         if not path:
             raise RuntimeError("claude binary not found")
 
-        # Prefer explicit allowed tools; avoid --dangerously-skip-permissions by default.
         allowed = []
         if getattr(request, "approval_policy", "ask") in ("auto", "full"):
             allowed = ["--allowedTools", "Read,Edit,Bash"]
@@ -85,7 +80,7 @@ class ClaudeAdapter(ProviderAdapter):
                     continue
                 try:
                     data = json.loads(text)
-                    event_type = data.get("type") or "message.delta"
+                    event_type = data.get("type") or data.get("event") or "message.delta"
                     yield AgentEvent(event_type, data)
                 except json.JSONDecodeError:
                     yield AgentEvent("message.delta", {"text": text})

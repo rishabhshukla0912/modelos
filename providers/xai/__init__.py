@@ -1,10 +1,10 @@
-"""Grok Build adapter using non-interactive `grok -p`."""
+"""Grok adapter using non-interactive `grok -p`."""
 
 import asyncio
 import json
 from typing import AsyncIterator
 
-from providers.base import AgentEvent, AgentRequest, ProviderAdapter
+from providers.base import AgentEvent, AgentRequest, ProviderAdapter, probe_auth
 from runtime.process import run_command, which
 
 
@@ -15,7 +15,7 @@ class GrokAdapter(ProviderAdapter):
         "streaming": True,
         "file_editing": True,
         "terminal": True,
-        "approval_events": False,
+        "approval_events": True,
         "native_usage": False,
         "session_resume": True,
     }
@@ -34,18 +34,13 @@ class GrokAdapter(ProviderAdapter):
             "status": "ok" if result.returncode == 0 else "error",
             "binary": path,
             "version": version,
-            "acp": "supported via `grok agent stdio` (verify locally)",
         }
 
     async def authenticate(self) -> dict:
         path = await which(self.binary)
         if not path:
             return {"authenticated": False, "method": "native", "detail": "binary missing"}
-        return {
-            "authenticated": None,
-            "method": "native",
-            "detail": "run `grok login` or set XAI_API_KEY; adapter does not extract credentials",
-        }
+        return await probe_auth(path, ["auth", "status"])
 
     async def start(self, request: AgentRequest) -> str:
         session_id = f"grok-{request.task_id[:8]}"
@@ -53,7 +48,6 @@ class GrokAdapter(ProviderAdapter):
         if not path:
             raise RuntimeError("grok binary not found")
 
-        # Default to non-always-approve; add --always-approve only when policy allows.
         approve = []
         if getattr(request, "approval_policy", "ask") in ("auto", "full"):
             approve = ["--always-approve"]
