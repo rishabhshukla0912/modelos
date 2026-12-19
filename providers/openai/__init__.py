@@ -4,7 +4,7 @@ import asyncio
 import json
 from typing import AsyncIterator
 
-from providers.base import AgentEvent, AgentRequest, ProviderAdapter
+from providers.base import AgentEvent, AgentRequest, ProviderAdapter, probe_auth
 from runtime.process import run_command, which
 
 
@@ -40,11 +40,7 @@ class CodexAdapter(ProviderAdapter):
         path = await which(self.binary)
         if not path:
             return {"authenticated": False, "method": "native", "detail": "binary missing"}
-        return {
-            "authenticated": None,
-            "method": "native",
-            "detail": "run `codex login` or check status manually; adapter does not extract credentials",
-        }
+        return await probe_auth(path, ["login", "status"])
 
     async def start(self, request: AgentRequest) -> str:
         session_id = f"codex-{request.task_id[:8]}"
@@ -52,7 +48,6 @@ class CodexAdapter(ProviderAdapter):
         if not path:
             raise RuntimeError("codex binary not found")
 
-        # Conservative default: read-only unless approval_policy allows writes.
         sandbox_flag = []
         if getattr(request, "approval_policy", "ask") in ("auto", "full"):
             sandbox_flag = ["--full-auto"]
