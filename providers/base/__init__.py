@@ -60,3 +60,20 @@ class ProviderAdapter(ABC):
     async def get_usage(self) -> dict:
         """Return usage info with explicit provenance. Never invent numbers."""
         ...
+
+
+LOGIN_HINTS = ("logged in", "authenticated", "signed in", "login successful")
+LOGOUT_HINTS = ("not logged", "not authenticated", "please login", "please log in", "sign in", "run `login`")
+
+
+async def probe_auth(binary_path: str, args: list[str]) -> dict:
+    """Run a native status command. Returns a boolean, never credentials or raw output."""
+    from runtime.process import run_command
+
+    result = await run_command([binary_path, *args])
+    blob = f"{result.stdout} {result.stderr}".lower()
+    if any(hint in blob for hint in LOGOUT_HINTS):
+        return {"authenticated": False, "method": "native", "detail": "native login required"}
+    if any(hint in blob for hint in LOGIN_HINTS):
+        return {"authenticated": True, "method": "native", "detail": "native session present"}
+    return {"authenticated": None, "method": "native", "detail": "probe inconclusive; use the CLI login"}
