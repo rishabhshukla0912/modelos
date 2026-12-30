@@ -49,8 +49,11 @@ class CodexAdapter(ProviderAdapter):
             raise RuntimeError("codex binary not found")
 
         sandbox_flag = []
-        if getattr(request, "approval_policy", "ask") in ("auto", "full"):
-            sandbox_flag = ["--full-auto"]
+        policy = getattr(request, "approval_policy", "ask")
+        if policy in ("auto", "full"):
+            # --full-auto is no longer supported by current Codex CLI.
+            # workspace-write allows edits inside the worktree without prompts in exec mode.
+            sandbox_flag = ["--sandbox", "workspace-write"]
         cmd = [path, "exec", "--json", *sandbox_flag, request.prompt]
 
         proc = await asyncio.create_subprocess_exec(
@@ -87,10 +90,19 @@ class CodexAdapter(ProviderAdapter):
         except Exception as e:
             yield AgentEvent("session.failed", {"error": str(e)})
         finally:
-            if proc.returncode is None:
-                proc.terminate()
+            rc = proc.returncode
+            if rc is None:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2)
+                    rc = proc.returncode
+                except asyncio.TimeoutError:
+                    proc.terminate()
+                    rc = -1
             self._processes.pop(session_id, None)
-            yield AgentEvent("session.completed", {"session_id": session_id})
+            if rc and rc != 0:
+                yield AgentEvent("session.failed", {"error": f"codex exited with code {rc}", "returncode": rc})
+            else:
+                yield AgentEvent("session.completed", {"session_id": session_id})
 
     async def interrupt(self, session_id: str) -> None:
         proc = self._processes.pop(session_id, None)
