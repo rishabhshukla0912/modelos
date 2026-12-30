@@ -216,6 +216,18 @@ _APP = None
 _CHECKPOINTER = None
 
 
+async def close_checkpointer():
+    """Close the async SQLite connection so test processes can exit."""
+    global _CHECKPOINTER, _APP
+    if _CHECKPOINTER is not None and hasattr(_CHECKPOINTER, "conn"):
+        try:
+            await _CHECKPOINTER.conn.close()
+        except Exception:
+            pass
+    _CHECKPOINTER = None
+    _APP = None
+
+
 async def get_app():
     """Lazy async initialization of the compiled graph with AsyncSqliteSaver."""
     global _APP, _CHECKPOINTER
@@ -275,13 +287,16 @@ async def stream_task(
             yield {"type": f"node.{node}", "data": {"thread_id": tid, "node": node, "payload": safe}}
         snapshot = await app.aget_state(config)
         interrupted = bool(snapshot.next)
+        values = snapshot.values or {}
+        status = "interrupted" if interrupted else ("failed" if values.get("error") and values.get("error") != "rejected" else "completed")
         yield {
             "type": "workflow.finished",
             "data": {
                 "thread_id": tid,
-                "status": "interrupted" if interrupted else "completed",
+                "status": status,
                 "next": list(snapshot.next) if interrupted else [],
-                "values": _serialize_payload(snapshot.values),
+                "values": _serialize_payload(values),
+                "error": values.get("error"),
             },
         }
     except Exception as e:
@@ -306,11 +321,14 @@ async def run_task(
     )
     snapshot = await app.aget_state(config)
     interrupted = bool(snapshot.next)
+    values = snapshot.values or {}
+    status = "interrupted" if interrupted else ("failed" if values.get("error") and values.get("error") != "rejected" else "completed")
     return {
-        "status": "interrupted" if interrupted else "completed",
+        "status": status,
         "thread_id": tid,
         "state": _serialize_payload(result),
         "next": list(snapshot.next) if interrupted else [],
+        "error": values.get("error"),
     }
 
 
