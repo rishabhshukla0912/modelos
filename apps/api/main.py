@@ -11,6 +11,13 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+# Load .env if present (python-dotenv is a dependency of pydantic-settings)
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -333,8 +340,11 @@ def worktree_file(thread_id: str, path: str) -> dict:
     root = _worktree(thread_id)
     if not root:
         raise HTTPException(404, "no worktree")
-    target = (Path(root) / path).resolve()
-    if not str(target).startswith(str(Path(root).resolve())):
+    root_path = Path(root).resolve()
+    target = (root_path / path).resolve()
+    try:
+        target.relative_to(root_path)
+    except ValueError:
         raise HTTPException(400, "path escapes worktree")
     if not target.is_file():
         raise HTTPException(404, "file not found")
@@ -344,16 +354,16 @@ def worktree_file(thread_id: str, path: str) -> dict:
 @app.get("/worktrees/{thread_id}/diff")
 async def worktree_side_by_side(thread_id: str) -> dict:
     path = _worktree(thread_id)
-    if not path:
-        raise HTTPException(404, "no worktree")
+    if not path or not Path(path).is_dir():
+        raise HTTPException(404, "worktree not found")
     return await worktree_diff(path)
 
 
 @app.post("/worktrees/{thread_id}/rollback")
 async def worktree_rollback(thread_id: str) -> dict:
     path = _worktree(thread_id)
-    if not path:
-        raise HTTPException(404, "no worktree")
+    if not path or not Path(path).is_dir():
+        raise HTTPException(404, "worktree not found")
     return await rollback_worktree(path)
 
 

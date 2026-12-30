@@ -2,16 +2,17 @@
 
 import os
 import uuid
-from typing import TypedDict
+from typing import TypedDict, Any
+from contextlib import asynccontextmanager
 
 try:
     from langgraph.graph import StateGraph, START, END
     from langgraph.types import interrupt, Command
-    from langgraph.checkpoint.sqlite import SqliteSaver
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
     HAS_LANGGRAPH = True
 except ImportError:
     HAS_LANGGRAPH = False
-    StateGraph = START = END = interrupt = Command = SqliteSaver = None  # type: ignore
+    StateGraph = START = END = interrupt = Command = AsyncSqliteSaver = None  # type: ignore
 
 from providers.base import AgentRequest
 from providers.openai import CodexAdapter
@@ -38,11 +39,16 @@ class TaskState(TypedDict, total=False):
     cleaned_up: bool
 
 
-ADAPTERS = {
-    "openai": CodexAdapter(),
-    "anthropic": ClaudeAdapter(),
-    "xai": GrokAdapter(),
-}
+# Built at runtime from env so custom BIN paths are honored
+def _make_adapters() -> dict:
+    return {
+        "openai": CodexAdapter(os.getenv("CODEX_BIN", "codex")),
+        "anthropic": ClaudeAdapter(os.getenv("CLAUDE_BIN", "claude")),
+        "xai": GrokAdapter(os.getenv("GROK_BIN", "grok")),
+    }
+
+
+ADAPTERS = _make_adapters()
 
 
 def route_task(state: TaskState) -> TaskState:
@@ -96,6 +102,31 @@ async def approval_gate(state: TaskState) -> TaskState:
     return {**state, "approved": False, "approval_note": "approval requested (interrupt unavailable)"}
 
 
+def _extract_text(content: dict) -> str | None:
+    """Extract human-readable text from various CLI event shapes."""
+    if not isinstance(content, dict):
+        return None
+    # Direct text / result
+    for key in ("text", "result", "content"):
+        val = content.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    # Codex item.completed / item.text
+    item = content.get("item")
+    if isinstance(item, dict):
+        t = item.get("text")
+        if isinstance(t, str) and t.strip():
+            return t
+    # Grok / streaming {"type":"text","data":...}
+    if content.get("type") == "text":
+        data = content.get("data")
+        if isinstance(data, str) and data.strip():
+            return data
+        if isinstance(data, dict) and isinstance(data.get("text"), str):
+            return data["text"]
+    return None
+
+
 async def execute_via_adapter(state: TaskState) -> TaskState:
     if state.get("approved") is False:
         return {**state, "result": "[skipped — not approved]", "error": "rejected"}
@@ -116,12 +147,16 @@ async def execute_via_adapter(state: TaskState) -> TaskState:
         events: list[dict] = []
         final_text: list[str] = []
         usage = {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None, "source": "unavailable"}
+        failed = False
         async for event in adapter.stream(session_id):
             content = event.content or {}
             events.append({"event_type": event.event_type, "content": content})
-            text = content.get("text") or content.get("result")
-            if isinstance(text, str):
+            text = _extract_text(content)
+            if text:
                 final_text.append(text)
+            # Detect explicit failure events
+            if event.event_type in ("session.failed", "error") or content.get("error"):
+                failed = True
             u = content.get("usage") or content.get("token_usage") or content
             if isinstance(u, dict):
                 if u.get("prompt_tokens") or u.get("input_tokens"):
@@ -134,19 +169,27 @@ async def execute_via_adapter(state: TaskState) -> TaskState:
                     usage["total_tokens"] = u.get("total_tokens")
                     usage["source"] = "event"
         result = "\n".join(final_text).strip() or "[no text result]"
-        return {**state, "session_id": session_id, "events": events, "result": result, "usage": usage, "error": None}
+        error = None
+        if failed:
+            error = result or "adapter reported failure"
+            result = result or "[failed]"
+        return {**state, "session_id": session_id, "events": events, "result": result, "usage": usage, "error": error}
     except Exception as e:
         return {**state, "error": str(e), "result": ""}
 
 
 async def cleanup_workspace(state: TaskState) -> TaskState:
+    # Keep the worktree so the operator can review / diff / rollback.
+    # Explicit discard is handled by a separate API endpoint.
     worktree = state.get("worktree_path")
     if not worktree:
         return {**state, "cleaned_up": True}
-    repo_root = worktree.split("/.modelos/worktrees/")[0] if "/.modelos/worktrees/" in worktree else None
-    if repo_root and await is_git_repo(repo_root):
-        result = await remove_worktree(repo_root, worktree, force=True)
-        return {**state, "cleaned_up": result.get("ok", False)}
+    # Only remove if the run was rejected or explicitly marked for discard
+    if state.get("error") == "rejected":
+        repo_root = worktree.split("/.modelos/worktrees/")[0] if "/.modelos/worktrees/" in worktree else None
+        if repo_root and await is_git_repo(repo_root):
+            result = await remove_worktree(repo_root, worktree, force=True)
+            return {**state, "cleaned_up": result.get("ok", False)}
     return {**state, "cleaned_up": False}
 
 
@@ -169,14 +212,40 @@ def build_graph(checkpointer=None):
 
 
 _CHECKPOINT_DB = os.getenv("MODELOS_CHECKPOINT_DB", "./modelos_checkpoints.db")
-_CHECKPOINTER = None
 _APP = None
+_CHECKPOINTER = None
 
-if HAS_LANGGRAPH and SqliteSaver is not None:
-    import sqlite3
-    _conn = sqlite3.connect(_CHECKPOINT_DB, check_same_thread=False)
-    _CHECKPOINTER = SqliteSaver(_conn)
+
+async def get_app():
+    """Lazy async initialization of the compiled graph with AsyncSqliteSaver."""
+    global _APP, _CHECKPOINTER
+    if _APP is not None:
+        return _APP
+    if not HAS_LANGGRAPH or AsyncSqliteSaver is None:
+        return None
+    import aiosqlite
+    conn = await aiosqlite.connect(_CHECKPOINT_DB)
+    _CHECKPOINTER = AsyncSqliteSaver(conn)
     _APP = build_graph(_CHECKPOINTER)
+    return _APP
+
+
+def _serialize_payload(payload: Any) -> Any:
+    """Make LangGraph interrupt / state payloads JSON-serializable."""
+    if payload is None:
+        return None
+    if isinstance(payload, (str, int, float, bool)):
+        return payload
+    if isinstance(payload, dict):
+        return {k: _serialize_payload(v) for k, v in payload.items()}
+    if isinstance(payload, (list, tuple)):
+        return [_serialize_payload(v) for v in payload]
+    # LangGraph Interrupt objects
+    if hasattr(payload, "value") and hasattr(payload, "id"):
+        return {"type": "interrupt", "value": _serialize_payload(getattr(payload, "value", None))}
+    if hasattr(payload, "__dict__"):
+        return _serialize_payload(payload.__dict__)
+    return str(payload)
 
 
 async def stream_task(
@@ -187,22 +256,24 @@ async def stream_task(
     thread_id: str | None = None,
 ):
     """Yields richer typed events: workflow.started, node.<name>, workflow.finished, workflow.error."""
-    if not HAS_LANGGRAPH or _APP is None:
+    app = await get_app()
+    if not HAS_LANGGRAPH or app is None:
         yield {"type": "workflow.error", "data": {"error": "langgraph not installed"}}
         return
     tid = thread_id or str(uuid.uuid4())
     config = {"configurable": {"thread_id": tid}}
     yield {"type": "workflow.started", "data": {"thread_id": tid, "prompt": prompt, "policy": approval_policy}}
     try:
-        async for event in _APP.astream(
+        async for event in app.astream(
             {"prompt": prompt, "preferred_provider": preferred_provider, "workspace": workspace, "approval_policy": approval_policy},
             config=config,
             stream_mode="updates",
         ):
             node = next(iter(event.keys())) if isinstance(event, dict) and event else "unknown"
             payload = event.get(node) if isinstance(event, dict) else event
-            yield {"type": f"node.{node}", "data": {"thread_id": tid, "node": node, "payload": payload}}
-        snapshot = await _APP.aget_state(config)
+            safe = _serialize_payload(payload)
+            yield {"type": f"node.{node}", "data": {"thread_id": tid, "node": node, "payload": safe}}
+        snapshot = await app.aget_state(config)
         interrupted = bool(snapshot.next)
         yield {
             "type": "workflow.finished",
@@ -210,7 +281,7 @@ async def stream_task(
                 "thread_id": tid,
                 "status": "interrupted" if interrupted else "completed",
                 "next": list(snapshot.next) if interrupted else [],
-                "values": snapshot.values,
+                "values": _serialize_payload(snapshot.values),
             },
         }
     except Exception as e:
@@ -224,34 +295,36 @@ async def run_task(
     approval_policy: str = "ask",
     thread_id: str | None = None,
 ) -> dict:
-    if not HAS_LANGGRAPH or _APP is None:
+    app = await get_app()
+    if not HAS_LANGGRAPH or app is None:
         return {"status": "error", "error": "langgraph not installed"}
     tid = thread_id or str(uuid.uuid4())
     config = {"configurable": {"thread_id": tid}}
-    result = await _APP.ainvoke(
+    result = await app.ainvoke(
         {"prompt": prompt, "preferred_provider": preferred_provider, "workspace": workspace, "approval_policy": approval_policy},
         config=config,
     )
-    snapshot = await _APP.aget_state(config)
+    snapshot = await app.aget_state(config)
     interrupted = bool(snapshot.next)
     return {
         "status": "interrupted" if interrupted else "completed",
         "thread_id": tid,
-        "state": result,
+        "state": _serialize_payload(result),
         "next": list(snapshot.next) if interrupted else [],
     }
 
 
 async def resume_task(thread_id: str, approved: bool) -> dict:
-    if not HAS_LANGGRAPH or _APP is None or Command is None:
+    app = await get_app()
+    if not HAS_LANGGRAPH or app is None or Command is None:
         return {"status": "error", "error": "langgraph not available"}
     config = {"configurable": {"thread_id": thread_id}}
-    result = await _APP.ainvoke(Command(resume={"approved": approved}), config=config)
-    snapshot = await _APP.aget_state(config)
+    result = await app.ainvoke(Command(resume={"approved": approved}), config=config)
+    snapshot = await app.aget_state(config)
     interrupted = bool(snapshot.next)
     return {
         "status": "interrupted" if interrupted else "completed",
         "thread_id": thread_id,
-        "state": result,
+        "state": _serialize_payload(result),
         "next": list(snapshot.next) if interrupted else [],
     }

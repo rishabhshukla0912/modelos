@@ -79,10 +79,96 @@ export const useConsole = create<ConsoleState>((set, get) => ({
   selectFile: (selectedPath) => set({ selectedPath }),
   runTeam: () => { void startRemote(get().prompt.trim(), true); },
   start: () => { clearTimers(); const { prompt, preferred, policy, auth, activeProjectId } = get(); const text = prompt.trim(); if (!text) return; void (async () => { if (await apiUp()) { useConsole.setState({ api: true }); await startRemote(text, false); return; } useConsole.setState({ api: false }); startLocal(text, preferred, policy, auth, activeProjectId); })(); },
-  decide: (approved) => { const id = get().activeId; const run = id ? current(id) : undefined; if (!id || !run || run.hold !== "approval") return; if (!approved) { pushEvent(id, event("approval.denied", "Rejected", "Execute skipped. Session kept.")); later(200, () => { pushEvent(id, event("session.completed", "Closed", "Rejected. Worktree removed. Session id kept for the ledger.")); patch(id, (item) => ({ ...item, status: "rejected", phase: "done", hold: null, approvalNote: "Rejected by operator.", files: [], diff: "", worktree: "" })); speak(run.projectId, "agent", run.selected, "Rejected. No files written."); }); return; } pushEvent(id, event("approval.granted", "Approved", `Writes allowed on ${run.sessionId}.`)); patch(id, (item) => ({ ...item, status: "running", phase: "approval", hold: null, approvalNote: "Approved by operator." })); later(180, () => execute(id)); },
-  interrupt: () => { const id = get().activeId; const run = id ? current(id) : undefined; if (!id || !run || run.status !== "running") return; clearTimers(); pushEvent(id, event("session.interrupted", "Interrupted", `${run.sessionId} stopped. History kept.`)); patch(id, (item) => ({ ...item, status: "interrupted", hold: "operator" })); },
-  drop: () => { const id = get().activeId; const run = id ? current(id) : undefined; if (!id || !run || run.status !== "running") return; clearTimers(); pushEvent(id, event("session.failed", "Provider dropped", `${run.sessionId} disconnected. Files already written are kept.`)); patch(id, (item) => ({ ...item, status: "failed", hold: "dropped" })); },
-  resume: () => { const id = get().activeId; const run = id ? current(id) : undefined; if (!id || !run) return; if (run.hold !== "operator" && run.hold !== "dropped" && run.status !== "failed") return; const auth = get().auth[run.selected]; if (auth === "signed-out") { pushEvent(id, event("session.failed", "Still signed out", "Mark the provider signed in after the native login, then resume.")); return; } pushEvent(id, event("session.started", "Session resumed", `Same id ${run.sessionId}. No second worktree.`)); patch(id, (item) => ({ ...item, status: "running", hold: null })); if (run.files.length > 0) { later(200, () => { pushEvent(id, event("session.completed", "Resumed", "Existing files kept. Nothing written again.")); patch(id, (item) => ({ ...item, status: "completed", phase: "done", hold: null })); speak(run.projectId, "agent", run.selected, "Resumed. Existing files kept."); }); return; } later(200, () => advance(id)); },
+  decide: (approved) => {
+    const id = get().activeId;
+    const run = id ? current(id) : undefined;
+    if (!id || !run || run.hold !== "approval") return;
+    if (get().api && run.id) {
+      // Real backend resume
+      fetch(`${API}/workflows/${run.id}/resume`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ approved }),
+      }).then(async (res) => {
+        if (!res.ok) {
+          pushEvent(id, event("session.failed", "Resume failed", `status ${res.status}`));
+          return;
+        }
+        const body = await res.json();
+        pushEvent(id, event("approval.granted", approved ? "Approved" : "Rejected", `Backend resumed: ${body.status}`));
+        patch(id, (item) => ({ ...item, status: body.status === "completed" ? "completed" : "interrupted", hold: null, approvalNote: approved ? "Approved by operator." : "Rejected by operator." }));
+      }).catch((err) => pushEvent(id, event("session.failed", "Resume error", String(err))));
+      return;
+    }
+    // Simulation path
+    if (!approved) {
+      pushEvent(id, event("approval.denied", "Rejected", "Execute skipped. Session kept."));
+      later(200, () => {
+        pushEvent(id, event("session.completed", "Closed", "Rejected. Worktree removed. Session id kept for the ledger."));
+        patch(id, (item) => ({ ...item, status: "rejected", phase: "done", hold: null, approvalNote: "Rejected by operator.", files: [], diff: "", worktree: "" }));
+        speak(run.projectId, "agent", run.selected, "Rejected. No files written.");
+      });
+      return;
+    }
+    pushEvent(id, event("approval.granted", "Approved", `Writes allowed on ${run.sessionId}.`));
+    patch(id, (item) => ({ ...item, status: "running", phase: "approval", hold: null, approvalNote: "Approved by operator." }));
+    later(180, () => execute(id));
+  },
+  interrupt: () => {
+    const id = get().activeId;
+    const run = id ? current(id) : undefined;
+    if (!id || !run || run.status !== "running") return;
+    clearTimers();
+    if (get().api && run.id) {
+      fetch(`${API}/workflows/${run.id}/interrupt`, { method: "POST" }).catch(() => {});
+    }
+    pushEvent(id, event("session.interrupted", "Interrupted", `${run.sessionId} stopped. History kept.`));
+    patch(id, (item) => ({ ...item, status: "interrupted", hold: "operator" }));
+  },
+  drop: () => {
+    const id = get().activeId;
+    const run = id ? current(id) : undefined;
+    if (!id || !run || run.status !== "running") return;
+    clearTimers();
+    pushEvent(id, event("session.failed", "Provider dropped", `${run.sessionId} disconnected. Files already written are kept.`));
+    patch(id, (item) => ({ ...item, status: "failed", hold: "dropped" }));
+  },
+  resume: () => {
+    const id = get().activeId;
+    const run = id ? current(id) : undefined;
+    if (!id || !run) return;
+    if (run.hold !== "operator" && run.hold !== "dropped" && run.status !== "failed") return;
+    const auth = get().auth[run.selected];
+    if (auth === "signed-out") {
+      pushEvent(id, event("session.failed", "Still signed out", "Mark the provider signed in after the native login, then resume."));
+      return;
+    }
+    if (get().api && run.id) {
+      fetch(`${API}/workflows/${run.id}/recover`, { method: "POST" })
+        .then(async (res) => {
+          if (!res.ok) {
+            pushEvent(id, event("session.failed", "Recover failed", `status ${res.status}`));
+            return;
+          }
+          const body = await res.json();
+          pushEvent(id, event("session.started", "Recovered", `Backend restarted: ${JSON.stringify(body).slice(0, 120)}`));
+          patch(id, (item) => ({ ...item, status: "running", hold: null }));
+        })
+        .catch((err) => pushEvent(id, event("session.failed", "Recover error", String(err))));
+      return;
+    }
+    pushEvent(id, event("session.started", "Session resumed", `Same id ${run.sessionId}. No second worktree.`));
+    patch(id, (item) => ({ ...item, status: "running", hold: null }));
+    if (run.files.length > 0) {
+      later(200, () => {
+        pushEvent(id, event("session.completed", "Resumed", "Existing files kept. Nothing written again."));
+        patch(id, (item) => ({ ...item, status: "completed", phase: "done", hold: null }));
+        speak(run.projectId, "agent", run.selected, "Resumed. Existing files kept.");
+      });
+      return;
+    }
+    later(200, () => advance(id));
+  },
 }));
 
 function startLocal(text: string, preferred: ProviderId | "", policy: Policy, auth: Record<ProviderId, AuthState>, activeProjectId: string) {

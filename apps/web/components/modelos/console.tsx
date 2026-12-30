@@ -40,6 +40,7 @@ export function Console() {
   const selectProject = useConsole((s) => s.selectProject);
   const handoff = useConsole((s) => s.handoff);
 
+  const api = useConsole((s) => s.api);
   const project = projects.find((item) => item.id === activeProjectId) ?? projects[0];
   const visible = runs.filter((run) => run.projectId === project.id);
   const active = visible.find((run) => run.id === activeId) ?? null;
@@ -48,6 +49,11 @@ export function Console() {
 
   return (
     <main className="min-h-screen bg-bg text-fg">
+      {!api && (
+        <div className="bg-amber-900/40 text-amber-200 text-sm px-4 py-2 text-center border-b border-amber-700/50">
+          Simulation mode — API offline. Runs are local only and do not launch real CLIs.
+        </div>
+      )}
       <header className="flex flex-wrap items-center gap-4 border-b border-line px-4 py-4 sm:px-6">
         <div className="flex items-center gap-3">
           <Mark />
