@@ -41,11 +41,19 @@ export function Console() {
   const handoff = useConsole((s) => s.handoff);
 
   const api = useConsole((s) => s.api);
+  const repos = useConsole((s) => s.repos);
+  const activeRepoPath = useConsole((s) => s.activeRepoPath);
+  const loadRepos = useConsole((s) => s.loadRepos);
+  const selectRepo = useConsole((s) => s.selectRepo);
+  const loadProjects = useConsole((s) => s.loadProjects);
   const project = projects.find((item) => item.id === activeProjectId) ?? projects[0];
   const visible = runs.filter((run) => run.projectId === project.id);
   const active = visible.find((run) => run.id === activeId) ?? null;
   const file = active?.files.find((item) => item.path === selectedPath) ?? null;
   const busy = active?.status === "running";
+
+  if (api && repos.length === 0) loadRepos();
+  if (api && projects.length === 1 && projects[0].id === "project-local") loadProjects();
 
   return (
     <main className="min-h-screen bg-bg text-fg">
@@ -131,6 +139,22 @@ export function Console() {
             )}
           </Panel>
           <Panel title="Dispatch">
+            <label className="mb-2 block text-sm text-muted" htmlFor="repo">
+              Repository
+            </label>
+            <select
+              id="repo"
+              value={activeRepoPath || ""}
+              onChange={(event) => selectRepo(event.target.value || null)}
+              className="mb-3 min-h-11 w-full rounded-md border border-line bg-bg px-3 text-sm"
+            >
+              <option value="">ModelOS folder (default)</option>
+              {repos.map((repo) => (
+                <option key={repo.id} value={repo.path}>
+                  {repo.name} — {repo.path}
+                </option>
+              ))}
+            </select>
             <label className="mb-2 block text-sm text-muted" htmlFor="prompt">
               Task
             </label>
@@ -379,6 +403,16 @@ export function Console() {
               </pre>
             ) : (
               <p className="text-sm text-muted">New files show as a unified diff against an empty tree.</p>
+            )}
+          </Panel>
+
+          <Panel title="Reply">
+            {active?.result ? (
+              <pre className="max-h-64 overflow-auto whitespace-pre-wrap text-sm leading-relaxed text-fg">
+                {active.result}
+              </pre>
+            ) : (
+              <p className="text-sm text-muted">Agent reply appears here after the run finishes.</p>
             )}
           </Panel>
         </section>

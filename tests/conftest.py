@@ -1,6 +1,9 @@
-import os
-import tempfile
+import pytest
 
-fd, path = tempfile.mkstemp(suffix=".db")
-os.close(fd)
-os.environ["DATABASE_URL"] = f"sqlite:///{path}"
+from engine.workflows import close_checkpointer
+
+
+@pytest.fixture(scope="session", autouse=True)
+async def close_db_after_tests():
+    yield
+    await close_checkpointer()

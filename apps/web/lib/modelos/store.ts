@@ -14,6 +14,8 @@ type ConsoleState = {
   selectedPath: string | null;
   runs: Run[];
   api: boolean;
+  repos: { id: string; path: string; name: string }[];
+  activeRepoPath: string | null;
   setPrompt: (value: string) => void;
   setPreferred: (value: ProviderId | "") => void;
   setPolicy: (value: Policy) => void;
@@ -31,6 +33,9 @@ type ConsoleState = {
   drop: () => void;
   resume: () => void;
   runTeam: () => void;
+  loadRepos: () => void;
+  selectRepo: (path: string | null) => void;
+  loadProjects: () => void;
 };
 
 const AUTH: Record<ProviderId, AuthState> = { openai: "unknown", anthropic: "unknown", xai: "unknown" };
@@ -66,13 +71,29 @@ export const useConsole = create<ConsoleState>((set, get) => ({
   selectedPath: null,
   runs: [],
   api: false,
+  repos: [],
+  activeRepoPath: null,
   setPrompt: (prompt) => set({ prompt }),
   setPreferred: (preferred) => set({ preferred }),
   setPolicy: (policy) => set({ policy }),
   setAuth: (id, value) => set((state) => ({ auth: { ...state.auth, [id]: value } })),
   setProjectName: (name) => set((state) => ({ projects: state.projects.map((project) => project.id === state.activeProjectId ? { ...project, name } : project) })),
   setInstructions: (instructions) => set((state) => ({ projects: state.projects.map((project) => project.id === state.activeProjectId ? { ...project, instructions } : project) })),
-  newProject: () => { const id = crypto.randomUUID(); set((state) => ({ projects: [...state.projects, { id, name: "New project", instructions: "", turns: [] }], activeProjectId: id, activeId: null, selectedPath: null })); },
+  newProject: () => {
+    const name = "New project";
+    if (get().api) {
+      fetch(`${API}/projects`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, instructions: "" }) })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const body = await res.json();
+          set((state) => ({ projects: [...state.projects, { id: body.id, name: body.name, instructions: body.instructions || "", turns: [] }], activeProjectId: body.id, activeId: null, selectedPath: null }));
+        })
+        .catch(() => {});
+    } else {
+      const id = crypto.randomUUID();
+      set((state) => ({ projects: [...state.projects, { id, name, instructions: "", turns: [] }], activeProjectId: id, activeId: null, selectedPath: null }));
+    }
+  },
   selectProject: (id) => set({ activeProjectId: id, activeId: null, selectedPath: null }),
   handoff: (target) => { const run = get().runs.find((item) => item.id === get().activeId); if (!run || (run.status !== "completed" && run.status !== "rejected")) return; const wrote = run.files.map((file) => file.path).join(", ") || "no files"; set({ preferred: target, prompt: `Continue in this project. ${run.selected} already handled: ${wrote}. Do not rewrite those paths.` }); get().start(); },
   selectRun: (id) => { const run = get().runs.find((item) => item.id === id); set({ activeId: id, selectedPath: run?.files[0]?.path ?? null }); },
@@ -83,9 +104,9 @@ export const useConsole = create<ConsoleState>((set, get) => ({
     const id = get().activeId;
     const run = id ? current(id) : undefined;
     if (!id || !run || run.hold !== "approval") return;
-    if (get().api && run.id) {
-      // Real backend resume
-      fetch(`${API}/workflows/${run.id}/resume`, {
+    const threadId = run.threadId || run.id;
+    if (get().api && threadId) {
+      fetch(`${API}/workflows/${threadId}/resume`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ approved }),
@@ -119,8 +140,9 @@ export const useConsole = create<ConsoleState>((set, get) => ({
     const run = id ? current(id) : undefined;
     if (!id || !run || run.status !== "running") return;
     clearTimers();
-    if (get().api && run.id) {
-      fetch(`${API}/workflows/${run.id}/interrupt`, { method: "POST" }).catch(() => {});
+    const threadId = run.threadId || run.id;
+    if (get().api && threadId) {
+      fetch(`${API}/workflows/${threadId}/interrupt`, { method: "POST" }).catch(() => {});
     }
     pushEvent(id, event("session.interrupted", "Interrupted", `${run.sessionId} stopped. History kept.`));
     patch(id, (item) => ({ ...item, status: "interrupted", hold: "operator" }));
@@ -143,8 +165,9 @@ export const useConsole = create<ConsoleState>((set, get) => ({
       pushEvent(id, event("session.failed", "Still signed out", "Mark the provider signed in after the native login, then resume."));
       return;
     }
-    if (get().api && run.id) {
-      fetch(`${API}/workflows/${run.id}/recover`, { method: "POST" })
+    const threadId = run.threadId || run.id;
+    if (get().api && threadId) {
+      fetch(`${API}/workflows/${threadId}/recover`, { method: "POST" })
         .then(async (res) => {
           if (!res.ok) {
             pushEvent(id, event("session.failed", "Recover failed", `status ${res.status}`));
@@ -169,6 +192,24 @@ export const useConsole = create<ConsoleState>((set, get) => ({
     }
     later(200, () => advance(id));
   },
+  loadRepos: () => {
+    if (!get().api) return;
+    fetch(`${API}/repos`).then(async (res) => {
+      if (!res.ok) return;
+      const body = await res.json();
+      set({ repos: body.repos || [] });
+    }).catch(() => {});
+  },
+  selectRepo: (path) => set({ activeRepoPath: path }),
+  loadProjects: () => {
+    if (!get().api) return;
+    fetch(`${API}/projects`).then(async (res) => {
+      if (!res.ok) return;
+      const body = await res.json();
+      const projects = (body.projects || []).map((p: any) => ({ id: p.id, name: p.name, instructions: p.instructions || "", turns: [] }));
+      if (projects.length) set({ projects, activeProjectId: projects[0].id });
+    }).catch(() => {});
+  },
 }));
 
 function startLocal(text: string, preferred: ProviderId | "", policy: Policy, auth: Record<ProviderId, AuthState>, activeProjectId: string) {
@@ -178,7 +219,7 @@ function startLocal(text: string, preferred: ProviderId | "", policy: Policy, au
   const sessionId = sessionIdFor(selected, short);
   const signedOut = auth[selected] === "signed-out";
   const context = briefFor(activeProjectId);
-  const run: Run = { id, prompt: text, preferred, selected, policy, status: signedOut ? "failed" : "running", events: [...(context ? [event("context.assembled", "Context handed over", context)] : []), event("session.started", "Session opened", `${sessionId} \u00b7 native auth ${auth[selected]}. No credentials stored.`)], files: [], diff: "", usage: { prompt_tokens: null, completion_tokens: null, total_tokens: null, source: "unavailable" }, worktree: `.modelos/worktrees/wt-${short}`, sessionId, projectId: activeProjectId, context, phase: "started", hold: signedOut ? "dropped" : null, approvalNote: null };
+  const run: Run = { id, threadId: null, prompt: text, preferred, selected, policy, status: signedOut ? "failed" : "running", events: [...(context ? [event("context.assembled", "Context handed over", context)] : []), event("session.started", "Session opened", `${sessionId} \u00b7 native auth ${auth[selected]}. No credentials stored.`)], files: [], diff: "", usage: { prompt_tokens: null, completion_tokens: null, total_tokens: null, source: "unavailable" }, worktree: `.modelos/worktrees/wt-${short}`, sessionId, projectId: activeProjectId, context, phase: "started", hold: signedOut ? "dropped" : null, approvalNote: null, result: "" };
   useConsole.setState((state) => ({ runs: [run, ...state.runs].slice(0, 12), activeId: id, selectedPath: null }));
   speak(activeProjectId, "operator", null, text);
   if (signedOut) { pushEvent(id, event("session.failed", "Login required", `${selected} is marked signed out. Sign in with the native CLI, then resume.`)); speak(activeProjectId, "agent", selected, "Blocked. Provider is signed out."); return; }
@@ -186,15 +227,45 @@ function startLocal(text: string, preferred: ProviderId | "", policy: Policy, au
 }
 
 async function startRemote(text: string, team: boolean) {
-  const { preferred, policy, activeProjectId } = useConsole.getState();
+  const { preferred, policy, activeProjectId, activeRepoPath } = useConsole.getState();
   const id = crypto.randomUUID();
   const selected = (preferred || "openai") as ProviderId;
   const sessionId = sessionIdFor(selected, id.slice(0, 8));
-  const run: Run = { id, prompt: text, preferred, selected, policy, status: "running", events: [event("session.started", "API session", `${API} \u00b7 ${sessionId}`)], files: [], diff: "", usage: { prompt_tokens: null, completion_tokens: null, total_tokens: null, source: "unavailable" }, worktree: "", sessionId, projectId: activeProjectId, context: "", phase: "started", hold: null, approvalNote: null };
+  const run: Run = { id, threadId: null, prompt: text, preferred, selected, policy, status: "running", events: [event("session.started", "API session", `${API} \u00b7 ${sessionId}`)], files: [], diff: "", usage: { prompt_tokens: null, completion_tokens: null, total_tokens: null, source: "unavailable" }, worktree: "", sessionId, projectId: activeProjectId, context: "", phase: "started", hold: null, approvalNote: null, result: "" };
   useConsole.setState((state) => ({ runs: [run, ...state.runs].slice(0, 12), activeId: id, selectedPath: null }));
-  const response = await fetch(team ? `${API}/workflows/multi` : `${API}/workflows/run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: text, preferred_provider: preferred || null, approval_policy: policy, project_id: activeProjectId === "project-local" ? null : activeProjectId, providers: ["openai", "anthropic", "xai"] }) });
+  const body: Record<string, unknown> = { prompt: text, preferred_provider: preferred || null, approval_policy: policy, project_id: activeProjectId === "project-local" ? null : activeProjectId, providers: ["openai", "anthropic", "xai"] };
+  if (activeRepoPath) body.workspace = activeRepoPath;
+  const response = await fetch(team ? `${API}/workflows/multi` : `${API}/workflows/run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   if (!response.ok) { pushEvent(id, event("session.failed", "API error", `status ${response.status}`)); patch(id, (item) => ({ ...item, status: "failed", hold: "dropped" })); return; }
-  await readSse(response, (type, data) => { const detail = typeof data.error === "string" ? data.error : JSON.stringify(data).slice(0, 240); pushEvent(id, event(type, type, detail)); if (type === "workflow.finished") { const status = data.status === "interrupted" ? "interrupted" : "completed"; patch(id, (item) => ({ ...item, status, phase: "done", hold: status === "interrupted" ? "approval" : null })); } if (type === "workflow.error") patch(id, (item) => ({ ...item, status: "failed", hold: "dropped" })); });
+  await readSse(response, async (type, data) => {
+    const detail = typeof data.error === "string" ? data.error : JSON.stringify(data).slice(0, 240);
+    pushEvent(id, event(type, type, detail));
+    if (type === "workflow.started" && typeof data.thread_id === "string") {
+      patch(id, (item) => ({ ...item, threadId: data.thread_id as string }));
+    }
+    if (type === "workflow.finished") {
+      const status = data.status === "interrupted" ? "interrupted" : (data.error ? "failed" : "completed");
+      const result = typeof data.values?.result === "string" ? data.values.result : "";
+      patch(id, (item) => ({ ...item, status, phase: "done", hold: status === "interrupted" ? "approval" : null, result }));
+      const threadId = data.thread_id as string | undefined;
+      if (threadId && status === "completed") {
+        try {
+          const filesRes = await fetch(`${API}/worktrees/${threadId}/files`);
+          if (filesRes.ok) {
+            const filesBody = await filesRes.json();
+            const files = (filesBody.files || []).map((p: string) => ({ path: p, content: "" }));
+            patch(id, (item) => ({ ...item, files }));
+          }
+          const diffRes = await fetch(`${API}/worktrees/${threadId}/diff`);
+          if (diffRes.ok) {
+            const diffBody = await diffRes.json();
+            patch(id, (item) => ({ ...item, diff: diffBody.diff || JSON.stringify(diffBody) }));
+          }
+        } catch { /* ignore */ }
+      }
+    }
+    if (type === "workflow.error") patch(id, (item) => ({ ...item, status: "failed", hold: "dropped" }));
+  });
 }
 
 function advance(id: string) {

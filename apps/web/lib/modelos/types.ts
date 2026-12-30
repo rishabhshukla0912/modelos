@@ -49,6 +49,7 @@ export type Usage = {
 
 export type Run = {
   id: string;
+  threadId: string | null;
   prompt: string;
   preferred: ProviderId | "";
   selected: ProviderId;
@@ -65,4 +66,5 @@ export type Run = {
   phase: Phase;
   hold: Hold;
   approvalNote: string | null;
+  result: string;
 };

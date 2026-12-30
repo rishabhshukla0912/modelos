@@ -243,9 +243,12 @@ async def workflows_run(body: RunBody):
                 if event.get("type") == "workflow.finished":
                     data = event.get("data") or {}
                     values = data.get("values") or {}
-                    _save_run(thread_id, body, data.get("status") or "completed", selected, values.get("worktree_path"), values.get("error"), values)
+                    status = data.get("status") or "completed"
+                    if values.get("error") and values.get("error") != "rejected":
+                        status = "failed"
+                    _save_run(thread_id, body, status, selected, values.get("worktree_path"), values.get("error"), values)
                     record_usage(thread_id, selected, values.get("session_id"), values.get("usage"))
-                    _add_turn(body.project_id, "agent", str(values.get("result") or data.get("status"))[:500], selected, thread_id)
+                    _add_turn(body.project_id, "agent", str(values.get("result") or status)[:500], selected, thread_id)
         except Exception as exc:
             _save_run(thread_id, body, "failed", selected, None, str(exc), {})
             yield _sse("workflow.error", {"thread_id": thread_id, "error": str(exc)})
@@ -308,6 +311,11 @@ async def workflow_interrupt(thread_id: str) -> dict:
         db.commit()
     adapter = ADAPTERS.get(provider or "")
     if adapter is not None:
+        # Processes are keyed by short session id (e.g. codex-<thread[:8]>)
+        short = thread_id[:8]
+        session_key = f"{(provider or 'codex')[:5]}-{short}"
+        await adapter.interrupt(session_key)
+        # Also try the raw thread_id in case the adapter used it
         await adapter.interrupt(thread_id)
     return {"thread_id": thread_id, "status": "interrupted"}
 
